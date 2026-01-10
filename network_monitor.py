@@ -1,56 +1,96 @@
 import time
 import subprocess
+import re
+import os
 from datetime import datetime
+from influxdb_client import InfluxDBClient, Point
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+# Load environment variables
+DB_URL = os.getenv("INFLUXDB_URL")
+DB_TOKEN = os.getenv("INFLUXDB_TOKEN")
+DB_ORG = os.getenv("INFLUXDB_ORG")
+DB_BUCKET = os.getenv("INFLUXDB_BUCKET")
+ROUTER_IP = os.getenv("LOCAL_IP") 
 
 TARGETS = [
-    {"name": "Local Router", "ip": "localIP"},
+    {"name": "Local Router", "ip": ROUTER_IP},
     {"name": "Google DNS", "ip": "8.8.8.8"},
-    {"name": "Cloudflare DNS", "ip": "1.1.1.1"}
+    {"name": "Cloudflare DNS", "ip": "1.1.1.1"},
+    {"name": "OpenDNS Cisco", "ip": "208.67.222.222"},
+    {"name": "Portal UOL", "ip": "uol.com.br"},
+    {"name": "Globo", "ip": "globo.com"},
+    {"name": "Terra", "ip": "terra.com.br"},
+    {"name": "G1", "ip": "g1.globo.com"}
 ]
 
-
-def check_ping(ip): # Will return True if ping is successful, False otherwise
-    command = ["ping", "-c", "1", "-W", "2", ip] # Using '-c 1' to send one packet and '-W 2' to wait for 2 seconds
-
-    response = subprocess.call(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    return response == 0
-
-def clean_terminal():
-    subprocess.call("clear", shell=True)
-
+def check_ping(ip):
+   
+    command = ["ping", "-c", "1", "-W", "2", ip]
+    try:
+        output = subprocess.check_output(command, stderr=subprocess.STDOUT, universal_newlines=True)
+        match = re.search(r'time=(\d+\.?\d*)', output)
+        if match:
+            return True, float(match.group(1))
+        return True, 0.0
+    except subprocess.CalledProcessError:
+        return False, 0.0
 
 def main():
-    print("Starting the Network Sentinel... (Press Ctrl + C to stop)")
-    time.sleep(1)
+    print("Starting the Network Sentinel V2")
+    print(f"Connecting to InfluxDB in: {DB_URL}")
+    time.sleep(5) 
 
     try:
+        client = InfluxDBClient(url=DB_URL, token=DB_TOKEN, org=DB_ORG)
+        write_api = client.write_api(write_options=SYNCHRONOUS)
+        print("Connected to InfluxDB successfully.")
+    except Exception as e:
+        print(f"Failed to connect to InfluxDB, check .env\nError: {e}")
+        return
+    
+    try:
         while True:
-            clean_terminal()
             now = datetime.now().strftime("%H:%M:%S")
-            print(f"---NETWORK STATUS: {now}---\n")
-            print(f"{"DEVICE":<20} | {"IP": <15} | {"STATUS"}")
-            print("-" * 50)
+            print(f"\n--- NETWORK STATUS: {now} ---")
+            print(f"{'DEVICE':<20} | {'IP':<15} | {'STATUS'}")
+            print("-" * 65)
 
             for target in TARGETS:
-                online = check_ping(target["ip"])
-
-                if online:
-                    status = "\033[92mOnline\033[0m"
-
-                else:
-                    status = "\033[91mOFFLINE\033[0m"
+                if target["ip"] is None: 
+                    continue 
                 
-                print(f"{target["name"]:<20} | {target['ip']:<15} | {status}")
+                online, ms = check_ping(target["ip"])
 
-            print("\n------------------------------------------------------")
+                # 1. Console log
+                if online:
+                    status_vis = f"\033[92mONLINE ({ms}ms)\033[0m"
+                    status_db = 1
+                else:
+                    status_vis = "\033[91mOFFLINE\033[0m"
+                    status_db = 0
+
+                print(f"{target['name']:<20} | {target['ip']:<15} | {status_vis}")
+
+                # 2. DB persistence
+                point = Point("network_latency") \
+                    .tag("host", target["name"]) \
+                    .tag("ip", target["ip"]) \
+                    .field("latency_ms", ms) \
+                    .field("status_code", status_db)
+                
+                try:
+   
+                    write_api.write(bucket=DB_BUCKET, org=DB_ORG, record=point)
+                except Exception as e:
+                    print(f"[DB Failure] Could not write to InfluxDB: {e}")
+
+            print("-" * 65)
             print("Updating in 5 seconds...")
             time.sleep(5)
 
     except KeyboardInterrupt:
-        print("\nSentinel stopped by the user.")
+        print("Exiting Network Sentinel V2...")
 
 if __name__ == "__main__":
     main()
-
-
